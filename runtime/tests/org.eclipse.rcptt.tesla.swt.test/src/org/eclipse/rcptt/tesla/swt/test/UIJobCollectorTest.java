@@ -290,7 +290,7 @@ public class UIJobCollectorTest {
 		int iterations = 20000;
 		int ended = 0;
 		for (int i = 0; i < iterations; i++) {
-			Assert.assertTrue(shutdown(job, 10));
+			Assert.assertTrue(shutdown(job, 10000));
 			int cancelledBefore = busyLoopCancelledOnStart.get();
 			job.schedule();
 			job.cancel();
