@@ -15,8 +15,11 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.core.resources.IWorkspace;
@@ -79,9 +82,13 @@ public class UIJobCollectorTest {
 		}
 	});
 	
+	private final AtomicInteger busyLoopRuns = new AtomicInteger();
+	private final AtomicInteger busyLoopCancelledOnStart = new AtomicInteger();
 	private final Job busyLoop = Job.create("busyloop", (ICoreRunnable)monitor -> {
+		busyLoopRuns.incrementAndGet();
 		if (monitor.isCanceled()) {
-			debug("Busyloop - cancelled upon start");	
+			busyLoopCancelledOnStart.incrementAndGet();
+			debug("Busyloop - cancelled upon start");
 			return;
 		}
 		debug("Busyloop - start");
@@ -232,20 +239,63 @@ public class UIJobCollectorTest {
 		UIJobCollector subject = new UIJobCollector(parameters, MANAGER);
 		prepare(subject);
 		Job job = busyLoop;
-		long stop = currentTimeMillis() + 10000;
+		long stop = currentTimeMillis() + 300000; // TMP: 5 minutes instead of 10 s
 		assertEmpty("No jobs on start", subject);
+		int raceFailures = 0;
+		int otherFailures = 0;
+		List<String> samples = new ArrayList<>();
+		long iterations = 0;
 		for (long i = 0; currentTimeMillis() < stop; i++) {
 			Assert.assertTrue(shutdown(job, 10000));
 			job.cancel();
 			job.join();
 			job.join();
 			debug("Attempt " + i);
+			int runsBefore = busyLoopRuns.get();
+			int cancelledBefore = busyLoopCancelledOnStart.get();
 			job.schedule();
 			job.cancel();
 			job.schedule();
-			assertNever(schedulingTolerance, "Should not step immediately. Iteration " + i, () -> isEmpty(subject));
+			long checkStart = currentTimeMillis();
+			long stopCheck = checkStart + 20; // TMP: 20 ms instead of schedulingTolerance
+			while (currentTimeMillis() < stopCheck) {
+				Thread.yield();
+				if (isEmpty(subject)) {
+					long failedAfter = currentTimeMillis() - checkStart;
+					int jobState = job.getState();
+					int tracked = subject.getCount();
+					int runs = busyLoopRuns.get() - runsBefore;
+					int cancelledOnStart = busyLoopCancelledOnStart.get() - cancelledBefore;
+					Thread.sleep(100);
+					boolean trackedLater = subject.getJobs().contains(job);
+					int stateLater = job.getState();
+					// race: the job is alive but still untracked 100 ms later
+					boolean race = !trackedLater && stateLater != Job.NONE;
+					if (race) {
+						raceFailures++;
+					} else {
+						otherFailures++;
+					}
+					if (samples.size() < 10) {
+						samples.add((race ? "RACE " : "OTHER ") + "iteration " + i
+								+ ", after " + failedAfter + " ms"
+								+ ", job state: " + jobState
+								+ ", tracked jobs: " + tracked
+								+ ", runs this iteration: " + runs
+								+ ", cancelled on start: " + cancelledOnStart
+								+ ", busyloop tracked 100 ms later: " + trackedLater
+								+ ", state 100 ms later: " + stateLater);
+					}
+					break; // go on with the next iteration
+				}
+			}
+			iterations = i + 1;
 			debug("End of attempt " + i);
 		}
+		String summary = "Iterations: " + iterations + ", race failures: " + raceFailures
+				+ ", other failures: " + otherFailures + "\n" + String.join("\n", samples);
+		System.out.println(summary);
+		Assert.assertTrue(summary, raceFailures == 0 && otherFailures == 0);
 	}
 
 	@Test
